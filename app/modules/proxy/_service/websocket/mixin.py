@@ -93,6 +93,7 @@ from app.core.resilience.toggles import bind_resilience_toggles
 from app.core.types import JsonValue
 from app.core.upstream_proxy import UpstreamProxyRouteError
 from app.core.utils.request_id import get_request_id, reset_request_id, set_request_id
+from app.core.utils.shared_future import _await_cleanup_deferring_cancellation
 from app.core.utils.sse import CODEX_KEEPALIVE_FRAME as CODEX_KEEPALIVE_FRAME  # noqa: F401
 from app.core.utils.sse import format_sse_event
 from app.core.utils.time import utcnow as utcnow
@@ -3683,6 +3684,16 @@ class _WebSocketMixin:
                 error_message=message,
             )
             return None, None
+
+        async def release_unopened_stream(lease: AccountLease | None) -> None:
+            if lease is None:
+                return
+            cancellation = await _await_cleanup_deferring_cancellation(
+                proxy._load_balancer.release_account_lease(lease), scheduler=scheduler_for(proxy)
+            )
+            if cancellation is not None:
+                raise cancellation
+
         max_attempts = _facade()._WEBSOCKET_MAX_ACCOUNT_ATTEMPTS
         excluded_account_ids: set[str] = set(request_state.excluded_account_ids)
         last_failover_exc: ProxyResponseError | None = None
@@ -3733,7 +3744,7 @@ class _WebSocketMixin:
             selected_stream_lease = request_state.websocket_stream_lease
             request_state.websocket_stream_lease = None
             if account is None:
-                await proxy._load_balancer.release_account_lease(selected_stream_lease)
+                await release_unopened_stream(selected_stream_lease)
                 if (
                     last_failover_exc is not None
                     and not require_preferred_account
@@ -3794,8 +3805,7 @@ class _WebSocketMixin:
                 # acquired stream lease so it does not keep consuming a
                 # stream-concurrency slot for a connection that never opens,
                 # exclude it, and reselect a healthy account.
-                await proxy._load_balancer.release_account_lease(selected_stream_lease)
-                selected_stream_lease = None
+                await release_unopened_stream(selected_stream_lease)
                 # Record a capacity-style failure so that if every account
                 # attempt hits a transient refresh-claim failover, the loop
                 # still surfaces a proper terminal error after exhaustion
@@ -3831,40 +3841,40 @@ class _WebSocketMixin:
                 last_failover_account = account
                 continue
             except ProxyResponseError as exc:
-                confirmed_pre_dispatch = is_confirmed_pre_dispatch_transport_error(exc)
-                if selected_account_model_replacement:
-                    # The account/model retry budget selected this replacement;
-                    # its connection failure must be surfaced rather than
-                    # consuming another account through generic failover. A
-                    # connect-phase transport failure on the replacement open
-                    # is still websocket-transport evidence, so arm the
-                    # handshake-denial marker even though the failover
-                    # decision is skipped.
-                    if (
-                        websocket_connect_transport_failure_code(
-                            exc,
-                            confirmed_pre_dispatch=confirmed_pre_dispatch,
+                # No connection took ownership. A disconnect while handling
+                # the failed open must still return the selected stream.
+                try:
+                    confirmed_pre_dispatch = is_confirmed_pre_dispatch_transport_error(exc)
+                    if selected_account_model_replacement:
+                        # The account/model retry budget selected this replacement;
+                        # its connection failure must be surfaced rather than
+                        # consuming another account through generic failover. A
+                        # connect-phase transport failure on the replacement open
+                        # is still websocket-transport evidence, so arm the
+                        # handshake-denial marker even though the failover
+                        # decision is skipped.
+                        if (
+                            websocket_connect_transport_failure_code(
+                                exc,
+                                confirmed_pre_dispatch=confirmed_pre_dispatch,
+                            )
+                            is not None
+                        ):
+                            mark_upstream_websocket_transport_failure()
+                        action = "surface"
+                    else:
+                        action = await proxy._decide_websocket_failover_action(
+                            account=account,
+                            exc=exc,
+                            request_state=request_state,
+                            attempt=attempt + 1,
+                            max_attempts=max_attempts,
+                            deterministic_failover_enabled=resilience.deterministic_failover_enabled,
+                            require_preferred_account=require_preferred_account,
                         )
-                        is not None
-                    ):
-                        mark_upstream_websocket_transport_failure()
-                    action = "surface"
-                else:
-                    action = await proxy._decide_websocket_failover_action(
-                        account=account,
-                        exc=exc,
-                        request_state=request_state,
-                        attempt=attempt + 1,
-                        max_attempts=max_attempts,
-                        deterministic_failover_enabled=resilience.deterministic_failover_enabled,
-                        require_preferred_account=require_preferred_account,
-                    )
+                finally:
+                    await release_unopened_stream(selected_stream_lease)
                 if action == "failover_next":
-                    # Release the dead route's stream lease before recording
-                    # the backoff so its concurrency slot never outlives the
-                    # failed connection attempt.
-                    await proxy._load_balancer.release_account_lease(selected_stream_lease)
-                    selected_stream_lease = None
                     if confirmed_pre_dispatch:
                         await _record_or_defer_confirmed_route_backoff(account)
                     last_failover_exc = exc
@@ -3874,8 +3884,6 @@ class _WebSocketMixin:
                 error = _parse_openai_error(exc.payload)
                 error_code = _normalize_error_code(error.code if error else None, error.type if error else None)
                 error_message = error.message if error else None
-                await proxy._load_balancer.release_account_lease(selected_stream_lease)
-                selected_stream_lease = None
                 if confirmed_pre_dispatch:
                     await _record_or_defer_confirmed_route_backoff(account)
                 await proxy._emit_websocket_connect_failure(
@@ -3891,11 +3899,11 @@ class _WebSocketMixin:
                 )
                 return None, None
             except BaseException:
-                await proxy._load_balancer.release_account_lease(selected_stream_lease)
+                await release_unopened_stream(selected_stream_lease)
                 raise
 
             if connect_result is None:
-                await proxy._load_balancer.release_account_lease(selected_stream_lease)
+                await release_unopened_stream(selected_stream_lease)
                 return None, None
             request_state.websocket_stream_lease = selected_stream_lease
             _clear_websocket_precreated_replay_fallback(request_state)

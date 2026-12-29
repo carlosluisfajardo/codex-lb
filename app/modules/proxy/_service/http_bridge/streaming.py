@@ -6,6 +6,7 @@ import json
 import logging
 import math
 from collections.abc import AsyncGenerator, Callable
+from contextlib import aclosing
 from typing import Any, AsyncIterator, Literal, Mapping, TypeVar, cast, get_args
 from uuid import uuid4
 
@@ -1072,8 +1073,8 @@ class _HTTPBridgeStreamingMixin:
                 runtime_config = dataclasses.replace(runtime_config, enabled=False)
             force_upstream_stream_transport = "http"
         if not runtime_config.enabled:
-            stream_with_retry = cast(Callable[..., AsyncIterator[str]], self._stream_with_retry)
-            async for line in stream_with_retry(
+            stream_with_retry = cast(Callable[..., AsyncGenerator[str, None]], self._stream_with_retry)
+            retry_stream = stream_with_retry(
                 payload,
                 headers,
                 codex_session_affinity=codex_session_affinity,
@@ -1088,8 +1089,10 @@ class _HTTPBridgeStreamingMixin:
                 upstream_stream_transport_override=force_upstream_stream_transport,
                 client_ip=client_ip,
                 enforce_openai_sdk_contract=enforce_openai_sdk_contract,
-            ):
-                yield line
+            )
+            async with aclosing(retry_stream):
+                async for line in retry_stream:
+                    yield line
             return
 
         request_scope_id = ensure_request_scope_id()
@@ -1099,7 +1102,7 @@ class _HTTPBridgeStreamingMixin:
         bridge_attempt_started_at = clock_for(self).monotonic()
         try:
             try:
-                async for line in self._stream_via_http_bridge(
+                bridge_stream = self._stream_via_http_bridge(
                     payload,
                     headers,
                     codex_session_affinity=codex_session_affinity,
@@ -1127,9 +1130,11 @@ class _HTTPBridgeStreamingMixin:
                     capacity_startup_ready_event=capacity_startup_ready_event,
                     deferred_account_backoff_tracker=deferred_account_backoff_tracker,
                     bridge_payload=bridge_payload,
-                ):
-                    bridge_yielded_any = True
-                    yield line
+                )
+                async with aclosing(bridge_stream):
+                    async for line in bridge_stream:
+                        bridge_yielded_any = True
+                        yield line
             except ProxyResponseError as exc:
                 # A transient failure to establish the bridge's upstream
                 # websocket session must not fail the turn while the plain
@@ -1256,8 +1261,8 @@ class _HTTPBridgeStreamingMixin:
             "stream_responses http bridge upstream unavailable; retrying over http upstream transport request_id=%s",
             request_id,
         )
-        stream_with_retry = cast(Callable[..., AsyncIterator[str]], self._stream_with_retry)
-        async for line in stream_with_retry(
+        stream_with_retry = cast(Callable[..., AsyncGenerator[str, None]], self._stream_with_retry)
+        retry_stream = stream_with_retry(
             payload,
             headers,
             codex_session_affinity=codex_session_affinity,
@@ -1272,8 +1277,10 @@ class _HTTPBridgeStreamingMixin:
             upstream_stream_transport_override="http",
             client_ip=client_ip,
             enforce_openai_sdk_contract=enforce_openai_sdk_contract,
-        ):
-            yield line
+        )
+        async with aclosing(retry_stream):
+            async for line in retry_stream:
+                yield line
 
     async def _stream_via_http_bridge_impl(
         self: Any,
@@ -4279,7 +4286,7 @@ class _HTTPBridgeStreamingMixin:
         self: Any,
         *args: Any,
         **kwargs: Any,
-    ) -> AsyncIterator[str]:
+    ) -> AsyncGenerator[str, None]:
         """Run one bridge request and release its process-level anchor pins."""
         request_id = ensure_request_id()
         inner_stream = self._stream_via_http_bridge_impl(

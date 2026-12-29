@@ -5,7 +5,17 @@ import json
 import logging
 import math
 import time
-from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Coroutine, Iterable, Iterator, Mapping
+from collections.abc import (
+    AsyncGenerator,
+    AsyncIterable,
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Coroutine,
+    Iterable,
+    Iterator,
+    Mapping,
+)
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
@@ -6586,7 +6596,7 @@ async def _stream_responses(
             enforce_openai_sdk_contract=enforce_openai_sdk_contract,
         )
 
-    stream = build_response_stream()
+    probed_source = build_response_stream()
     startup_handoff_tasks: list[asyncio.Task[str]] = []
     capacity_wait_token = _bind_propagated_capacity_startup_wait(capacity_wait_event)
     capacity_ready_token = _bind_propagated_capacity_startup_ready(capacity_ready_event)
@@ -6602,7 +6612,7 @@ async def _stream_responses(
     try:
         try:
             stream, startup_error = await _probe_stream_startup_error(
-                stream,
+                probed_source,
                 convert_event_errors=bridge_active and enforce_openai_sdk_contract,
                 convert_native_request_rejections=bridge_active and convert_native_request_rejections,
                 timeout_seconds=(
@@ -6706,12 +6716,11 @@ async def _stream_responses(
             keepalive_frame=keepalive_frame,
             on_keepalive=lambda: _record_stream_keepalive("responses"),
         )
-    # Outermost so a client close after the initial heartbeat still closes
-    # the service stream, including when the startup probe already completed.
-    stream = _guard_responses_startup_handoff(
-        stream,
+    # Close the body wrappers before the source so any keepalive pull settles
+    # first. The probe can start the source before the normalizer ever runs.
+    startup_handoff = _guard_responses_startup_handoff(
         startup_task=startup_handoff_tasks[0] if startup_handoff_tasks else None,
-        streams_to_close=(service_stream,),
+        streams_to_close=(probed_source, service_stream, stream),
         reservation_cleanup=reservation_cleanup,
         responses_service_cleanup_ready_event=responses_service_cleanup_ready_event,
         responses_owner_forward_dispatched_event=responses_owner_forward_dispatched_event,
@@ -6720,6 +6729,7 @@ async def _stream_responses(
     return DeliveryTracedStreamingResponse(
         stream,
         surface="responses",
+        body_context=startup_handoff,
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache, no-transform",
@@ -8174,8 +8184,8 @@ def _record_stream_keepalive(surface: str) -> None:
         stream_keepalive_sent_total.labels(surface=surface).inc()
 
 
+@asynccontextmanager
 async def _guard_responses_startup_handoff(
-    stream: AsyncIterator[str],
     *,
     startup_task: asyncio.Task[str] | None,
     streams_to_close: tuple[AsyncIterator[str], ...],
@@ -8183,10 +8193,9 @@ async def _guard_responses_startup_handoff(
     responses_service_cleanup_ready_event: asyncio.Event,
     responses_owner_forward_dispatched_event: asyncio.Event,
     responses_owner_forward_rejected_event: asyncio.Event,
-) -> AsyncIterator[str]:
+) -> AsyncGenerator[None, None]:
     try:
-        async for line in stream:
-            yield line
+        yield
     finally:
         with anyio.CancelScope(shield=True):
             release_candidate = startup_task is None
@@ -8331,6 +8340,8 @@ async def _stream_response_error_events(
             # a marked terminal straight back into a terminated stream.
             failed_event = synthetic_transport_failure_event(failed_event)
         yield retry_hint + format_sse_event(failed_event)
+    finally:
+        await _close_responses_stream_best_effort(stream, action="response error events")
 
 
 def _stream_startup_error_response(
@@ -9115,8 +9126,7 @@ async def _normalize_public_responses_stream(
     forward_unparseable_data: bool = False,
     preserve_native_failure_lifecycle: bool = False,
     convert_native_request_rejections: bool = False,
-) -> AsyncIterator[str]:
-    stream = _normalize_reasoning_summary_stream(stream)
+) -> AsyncGenerator[str, None]:
     """Normalize the upstream SSE event stream for the public /v1 surface.
 
     Args:
@@ -9131,6 +9141,32 @@ async def _normalize_public_responses_stream(
             forwarded verbatim and no synthesis happens — the Codex CLI
             relies on the upstream's native event shape.
     """
+    # Closing a suspended async-for does not close its source. Keep the
+    # formatting loop separate so all of its early exits share this cleanup.
+    summaries = _normalize_reasoning_summary_stream(stream)
+    events = _iter_public_response_events(
+        summaries,
+        enforce_openai_sdk_contract=enforce_openai_sdk_contract,
+        forward_unparseable_data=forward_unparseable_data,
+        preserve_native_failure_lifecycle=preserve_native_failure_lifecycle,
+        convert_native_request_rejections=convert_native_request_rejections,
+    )
+    try:
+        async for block in events:
+            yield block
+    finally:
+        await _close_responses_stream_best_effort(events, action="public response events")
+        await _close_responses_stream_best_effort(summaries, action="public responses normalizer")
+
+
+async def _iter_public_response_events(
+    stream: AsyncIterator[str],
+    *,
+    enforce_openai_sdk_contract: bool,
+    forward_unparseable_data: bool,
+    preserve_native_failure_lifecycle: bool,
+    convert_native_request_rejections: bool,
+) -> AsyncIterator[str]:
     terminal_seen = False
     done_seen = False
     unparseable_forwarded = False
@@ -10047,68 +10083,72 @@ async def _normalize_reasoning_summary_stream(stream: AsyncIterator[str]) -> Asy
         normalized["delta"] = cleaned
         return [format_sse_event(normalized)]
 
-    async for event_block in stream:
-        payload = _parse_sse_payload(event_block)
-        if payload is None:
-            yield event_block
-            continue
-        # Error frames can omit the discriminator and carry only ``error``;
-        # classify those as terminal so a pending reasoning candidate flushes
-        # before the frame is forwarded.
-        event_type = classify_event_type(payload)
-        event_key = _reasoning_summary_delta_key(payload)
-        if (
-            pending
-            and not _is_reasoning_summary_interleavable_event(event_type)
-            and not (
-                event_type in _REASONING_SUMMARY_DELTA_TYPES | _REASONING_SUMMARY_DONE_TYPES and event_key in pending
-            )
-        ):
-            for pending_key in tuple(pending):
-                for buffered in flush(pending_key):
-                    yield buffered
-        if event_type in _REASONING_SUMMARY_DELTA_TYPES:
-            delta = payload.get("delta")
-            if not isinstance(delta, str):
+    try:
+        async for event_block in stream:
+            payload = _parse_sse_payload(event_block)
+            if payload is None:
                 yield event_block
                 continue
-            key = event_key
-            if key in pending:
-                pending[key].append((payload, event_block))
-                buffered_text = "".join(cast(str, item.get("delta")) for item, _ in pending[key])
-                if _strip_blank_html_comment_lines(buffered_text) != buffered_text:
+            # Error frames can omit the discriminator and carry only ``error``;
+            # classify those as terminal so a pending reasoning candidate flushes
+            # before the frame is forwarded.
+            event_type = classify_event_type(payload)
+            event_key = _reasoning_summary_delta_key(payload)
+            if (
+                pending
+                and not _is_reasoning_summary_interleavable_event(event_type)
+                and not (
+                    event_type in _REASONING_SUMMARY_DELTA_TYPES | _REASONING_SUMMARY_DONE_TYPES
+                    and event_key in pending
+                )
+            ):
+                for pending_key in tuple(pending):
+                    for buffered in flush(pending_key):
+                        yield buffered
+            if event_type in _REASONING_SUMMARY_DELTA_TYPES:
+                delta = payload.get("delta")
+                if not isinstance(delta, str):
+                    yield event_block
+                    continue
+                key = event_key
+                if key in pending:
+                    pending[key].append((payload, event_block))
+                    buffered_text = "".join(cast(str, item.get("delta")) for item, _ in pending[key])
+                    if _strip_blank_html_comment_lines(buffered_text) != buffered_text:
+                        for buffered in flush(key):
+                            yield buffered
+                        continue
+                    if _could_be_blank_html_comment_line(buffered_text):
+                        continue
                     for buffered in flush(key):
                         yield buffered
                     continue
-                if _could_be_blank_html_comment_line(buffered_text):
+                cleaned_delta = _strip_blank_html_comment_lines(delta)
+                if cleaned_delta != delta:
+                    normalized_payload = dict(payload)
+                    normalized_payload["delta"] = cleaned_delta
+                    yield format_sse_event(normalized_payload)
                     continue
+                if _could_be_blank_html_comment_line(delta):
+                    pending[key] = [(payload, event_block)]
+                    continue
+                yield event_block
+                continue
+            if event_type in _REASONING_SUMMARY_DONE_TYPES:
+                key = event_key
                 for buffered in flush(key):
                     yield buffered
-                continue
-            cleaned_delta = _strip_blank_html_comment_lines(delta)
-            if cleaned_delta != delta:
-                normalized_payload = dict(payload)
-                normalized_payload["delta"] = cleaned_delta
-                yield format_sse_event(normalized_payload)
-                continue
-            if _could_be_blank_html_comment_line(delta):
-                pending[key] = [(payload, event_block)]
-                continue
+            elif event_type in _PUBLIC_RESPONSE_STREAM_TERMINAL_TYPES:
+                for key in tuple(pending):
+                    for buffered in flush(key):
+                        yield buffered
             yield event_block
-            continue
-        if event_type in _REASONING_SUMMARY_DONE_TYPES:
-            key = event_key
+
+        for key in tuple(pending):
             for buffered in flush(key):
                 yield buffered
-        elif event_type in _PUBLIC_RESPONSE_STREAM_TERMINAL_TYPES:
-            for key in tuple(pending):
-                for buffered in flush(key):
-                    yield buffered
-        yield event_block
-
-    for key in tuple(pending):
-        for buffered in flush(key):
-            yield buffered
+    finally:
+        await _close_responses_stream_best_effort(stream, action="reasoning summary")
 
 
 def _is_public_passthrough_output_item_type(item_type: str) -> bool:
