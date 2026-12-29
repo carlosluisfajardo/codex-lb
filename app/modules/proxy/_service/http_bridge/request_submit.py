@@ -6,7 +6,8 @@ import logging
 import math
 import random
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from typing import Any, Literal, Mapping, cast
 from uuid import uuid4
@@ -68,6 +69,7 @@ from app.core.utils.request_id import (
     reset_request_id,
     set_request_id,
 )
+from app.core.utils.shared_future import _await_cleanup_deferring_cancellation
 from app.core.utils.sse import format_sse_event, parse_sse_data_json
 from app.db.models import DashboardSettings, StickySessionKind
 from app.modules.api_keys.service import (
@@ -1023,28 +1025,7 @@ class _HTTPBridgeRequestSubmitMixin:
             released_admission_waiter = await self._release_http_bridge_admission_preregistration(
                 session, request_state=request_state
             )
-            if request_state.claimed_half_open_until > 0.0 and request_state.response_create_attempt_count == 0:
-                # This admission claimed the half-open probe but the request
-                # never ATTEMPTED the upstream send — a poisoned-anchor
-                # rejection, a recovery-journal or operation-ledger refusal,
-                # a reconnect failure, or a completed-operation spool return.
-                # The attempt marker, not the sent timestamp, decides this:
-                # an ambiguous send failure clears the timestamp while the
-                # frame may already be running upstream, and releasing that
-                # probe would let a second dispatch run beside it.
-                # Hand exactly that probe back and restore the transition
-                # marker (an expired but positive cooldown) so the next
-                # request re-claims the lease instead of the whole window
-                # suppressing traffic behind a probe that never flew.
-                async with self._http_bridge_retry_circuit_lock:
-                    unused_probe_state = self._http_bridge_retry_circuits.get(session.key)
-                    if (
-                        unused_probe_state is not None
-                        and unused_probe_state.half_open_until == request_state.claimed_half_open_until
-                    ):
-                        unused_probe_state.half_open_until = 0.0
-                        unused_probe_state.cooldown_until = clock_for(self).monotonic() - 1.0
-                request_state.claimed_half_open_until = 0.0
+            await self._release_unused_http_bridge_probe(session, request_state)
             # Inner pre-submit cleanup may clear the reservation before control
             # returns here, so ownership must be captured before awaiting it.
             # Only that request, or one whose pre-dispatch exit just released
@@ -2678,6 +2659,29 @@ class _HTTPBridgeRequestSubmitMixin:
                     await _await_task_deferring_cancellation(retire_task)
                 raise
 
+    async def _release_unused_http_bridge_probe(
+        self: Any, session: "_HTTPBridgeSession", request_state: _WebSocketRequestState
+    ) -> None:
+        # An ambiguous send clears the sent timestamp, but it may still be
+        # live upstream. Only an unattempted request can return its probe.
+        claimed_until = request_state.claimed_half_open_until
+        if claimed_until <= 0.0 or request_state.response_create_attempt_count != 0:
+            return
+
+        async def release_claim() -> None:
+            async with self._http_bridge_retry_circuit_lock:
+                state = self._http_bridge_retry_circuits.get(session.key)
+                if state is not None and state.half_open_until == claimed_until:
+                    state.half_open_until = 0.0
+                    # Restore the expired cooldown so the next submit claims
+                    # one probe rather than opening the window to all callers.
+                    state.cooldown_until = clock_for(self).monotonic() - 1.0
+                request_state.claimed_half_open_until = 0.0
+
+        cancellation = await _await_cleanup_deferring_cancellation(release_claim(), scheduler=scheduler_for(self))
+        if cancellation is not None:
+            raise cancellation
+
     async def _cleanup_http_bridge_submit_interruption(
         self: Any,
         session: "_HTTPBridgeSession",
@@ -2689,122 +2693,150 @@ class _HTTPBridgeRequestSubmitMixin:
         admission_waiter_registered: bool = False,
     ) -> None:
         retire_closed_session = False
-        async with session.pending_lock:
-            if request_enqueued and request_state in session.pending_requests:
-                session.pending_requests.remove(request_state)
-            if counted_in_queue:
-                session.queued_request_count = max(0, session.queued_request_count - 1)
-            if admission_waiter_registered or request_state.admission_waiter_preregistered:
-                session.admission_waiter_count = max(0, session.admission_waiter_count - 1)
-                request_state.admission_waiter_preregistered = False
-            retire_closed_session = session.closed and session.admission_waiter_count == 0
-        if (
-            request_state.recovery_attempt_fingerprint is not None
-            and not request_state.recovery_attempt_claimed
-            and not request_state.recovery_attempt_dispatched
-            and session.durable_session_id is not None
-            and session.durable_owner_epoch is not None
-        ):
-            rollback_recovery_attempt = getattr(self._durable_bridge, "rollback_recovery_attempt_before_dispatch", None)
-            if callable(rollback_recovery_attempt):
-                try:
-                    await _call_with_supported_optional_kwargs(
-                        rollback_recovery_attempt,
-                        optional_kwargs={},
-                        session_id=session.durable_session_id,
-                        api_key_id=session.key.api_key_id,
-                        instance_id=_service_get_settings().http_responses_session_bridge_instance_id,
-                        owner_epoch=session.durable_owner_epoch,
-                        request_fingerprint=request_state.recovery_attempt_fingerprint,
-                    )
-                except Exception:
-                    logger.warning(
-                        "Failed to roll back pre-dispatch HTTP bridge recovery checkpoint request_id=%s",
-                        request_state.request_id,
-                        exc_info=True,
-                    )
-        if (
-            (request_state.operation_created or request_state.operation_rebound)
-            and request_state.operation_registered
-            and request_state.operation_id is not None
-            and not request_state.operation_dispatched
-            and session.durable_session_id is not None
-            and session.durable_owner_epoch is not None
-        ):
-            rollback_operation = getattr(self._durable_bridge, "rollback_operation_before_dispatch", None)
-            if callable(rollback_operation):
-                try:
-                    rolled_back = await _call_with_supported_optional_kwargs(
-                        rollback_operation,
-                        optional_kwargs={
-                            "restore_rebound": request_state.operation_rebound,
-                            "rebound_from_session_id": request_state.operation_rebound_from_session_id,
-                            "rebound_from_account_id": request_state.operation_rebound_from_account_id,
-                            "rebound_from_model": request_state.operation_rebound_from_model,
-                            "rebound_from_parent_response_id": request_state.operation_rebound_from_parent_response_id,
-                        },
-                        operation_id=request_state.operation_id,
-                        session_id=session.durable_session_id,
-                        instance_id=_service_get_settings().http_responses_session_bridge_instance_id,
-                        owner_epoch=session.durable_owner_epoch,
-                    )
-                except Exception:
-                    rolled_back = False
-                    logger.warning(
-                        "Failed to roll back pre-dispatch HTTP bridge operation operation_id=%s",
-                        request_state.operation_id,
-                        exc_info=True,
-                    )
-                if rolled_back:
-                    request_state.operation_registered = False
-                    request_state.operation_created = False
-                    if request_state.operation_rebound:
-                        # The failed durable row was restored rather than
-                        # deleted. Preserve its identity so a capacity/gate
-                        # retry must rebind that exact fence before send.
-                        request_state.operation_rebind_required = True
-                        request_state.operation_rebound = False
-                    else:
-                        request_state.operation_id = None
-                        request_state.operation_fingerprint = None
-                        request_state.operation_parent_response_id = None
-        self._cancel_request_state_api_key_reservation_heartbeat(request_state)
-        if request_state.response_create_gate is not None:
-            if gate_acquired or request_state.response_create_gate_acquired:
+        cleanup_error: BaseException | None = None
+        deferred_cancellation: asyncio.CancelledError | None = None
+
+        @contextmanager
+        def finish_step() -> Iterator[None]:
+            # Each resource has its own owner. A failed release must not
+            # prevent the remaining releases or mask the first error.
+            nonlocal cleanup_error, deferred_cancellation
+            try:
+                yield
+            except asyncio.CancelledError as exc:
+                deferred_cancellation = deferred_cancellation or exc
+            except BaseException as exc:
+                cleanup_error = cleanup_error or exc
+
+        async def detach_pending() -> None:
+            nonlocal retire_closed_session
+            async with session.pending_lock:
+                if request_enqueued and request_state in session.pending_requests:
+                    session.pending_requests.remove(request_state)
+                if counted_in_queue:
+                    session.queued_request_count = max(0, session.queued_request_count - 1)
+                if admission_waiter_registered or request_state.admission_waiter_preregistered:
+                    session.admission_waiter_count = max(0, session.admission_waiter_count - 1)
+                    request_state.admission_waiter_preregistered = False
+                retire_closed_session = session.closed and session.admission_waiter_count == 0
+
+        with finish_step():
+            deferred_cancellation = await _await_cleanup_deferring_cancellation(
+                detach_pending(), scheduler=scheduler_for(self)
+            )
+        with finish_step():
+            if (
+                request_state.recovery_attempt_fingerprint is not None
+                and not request_state.recovery_attempt_claimed
+                and not request_state.recovery_attempt_dispatched
+                and session.durable_session_id is not None
+                and session.durable_owner_epoch is not None
+            ):
+                rollback_recovery_attempt = getattr(
+                    self._durable_bridge, "rollback_recovery_attempt_before_dispatch", None
+                )
+                if callable(rollback_recovery_attempt):
+                    try:
+                        await _call_with_supported_optional_kwargs(
+                            rollback_recovery_attempt,
+                            optional_kwargs={},
+                            session_id=session.durable_session_id,
+                            api_key_id=session.key.api_key_id,
+                            instance_id=_service_get_settings().http_responses_session_bridge_instance_id,
+                            owner_epoch=session.durable_owner_epoch,
+                            request_fingerprint=request_state.recovery_attempt_fingerprint,
+                        )
+                    except Exception:
+                        logger.warning(
+                            "Failed to roll back pre-dispatch HTTP bridge recovery checkpoint request_id=%s",
+                            request_state.request_id,
+                            exc_info=True,
+                        )
+        with finish_step():
+            if (
+                (request_state.operation_created or request_state.operation_rebound)
+                and request_state.operation_registered
+                and request_state.operation_id is not None
+                and not request_state.operation_dispatched
+                and session.durable_session_id is not None
+                and session.durable_owner_epoch is not None
+            ):
+                rollback_operation = getattr(self._durable_bridge, "rollback_operation_before_dispatch", None)
+                if callable(rollback_operation):
+                    try:
+                        rolled_back = await _call_with_supported_optional_kwargs(
+                            rollback_operation,
+                            optional_kwargs={
+                                "restore_rebound": request_state.operation_rebound,
+                                "rebound_from_session_id": request_state.operation_rebound_from_session_id,
+                                "rebound_from_account_id": request_state.operation_rebound_from_account_id,
+                                "rebound_from_model": request_state.operation_rebound_from_model,
+                                "rebound_from_parent_response_id": (
+                                    request_state.operation_rebound_from_parent_response_id
+                                ),
+                            },
+                            operation_id=request_state.operation_id,
+                            session_id=session.durable_session_id,
+                            instance_id=_service_get_settings().http_responses_session_bridge_instance_id,
+                            owner_epoch=session.durable_owner_epoch,
+                        )
+                    except Exception:
+                        rolled_back = False
+                        logger.warning(
+                            "Failed to roll back pre-dispatch HTTP bridge operation operation_id=%s",
+                            request_state.operation_id,
+                            exc_info=True,
+                        )
+                    if rolled_back:
+                        request_state.operation_registered = False
+                        request_state.operation_created = False
+                        if request_state.operation_rebound:
+                            # The failed durable row was restored rather than
+                            # deleted. Preserve its identity so a capacity/gate
+                            # retry must rebind that exact fence before send.
+                            request_state.operation_rebind_required = True
+                            request_state.operation_rebound = False
+                        else:
+                            request_state.operation_id = None
+                            request_state.operation_fingerprint = None
+                            request_state.operation_parent_response_id = None
+        with finish_step():
+            self._cancel_request_state_api_key_reservation_heartbeat(request_state)
+        with finish_step():
+            if request_state.response_create_gate is not None or gate_acquired:
+                # The shared helper returns admission and the account lease
+                # even for a waiter that never acquired the semaphore.
                 await _release_websocket_response_create_gate(
                     request_state, session.response_create_gate, scheduler=scheduler_for(self)
                 )
-            else:
-                account_response_create_lease = request_state.account_response_create_lease
-                account_response_create_release = request_state.account_response_create_release
-                request_state.account_response_create_lease = None
-                request_state.account_response_create_release = None
-                if account_response_create_lease is not None and account_response_create_release is not None:
-                    await account_response_create_release(account_response_create_lease)
-                if request_state.response_create_admission is not None:
-                    request_state.response_create_admission.release()
-                    request_state.response_create_admission = None
-                request_state.awaiting_response_created = False
-                request_state.response_create_gate = None
-                request_state.response_create_gate_acquired = False
-        elif gate_acquired:
-            await _release_websocket_response_create_gate(
-                request_state, session.response_create_gate, scheduler=scheduler_for(self)
+        with finish_step():
+            await self._release_unused_http_bridge_probe(session, request_state)
+        with finish_step():
+            if retire_closed_session:
+                await self._retire_stale_pending_http_bridge_session(
+                    session,
+                    detail="last_admission_waiter_cancelled",
+                    response_events_seen=max(
+                        request_state.response_event_count,
+                        int(
+                            request_state.response_id is not None
+                            or request_state.latency_response_created_ms is not None
+                        ),
+                    ),
+                    # The session was already closed when the last admission
+                    # waiter cancelled; its reader is gone, so post-suspension
+                    # liveness signals cannot make it serviceable again.
+                    allow_liveness_revive=False,
+                )
+        with finish_step():
+            cancellation = await _await_cleanup_deferring_cancellation(
+                self._maybe_release_idle_http_bridge_session_lease(session), scheduler=scheduler_for(self)
             )
-        if retire_closed_session:
-            await self._retire_stale_pending_http_bridge_session(
-                session,
-                detail="last_admission_waiter_cancelled",
-                response_events_seen=max(
-                    request_state.response_event_count,
-                    int(request_state.response_id is not None or request_state.latency_response_created_ms is not None),
-                ),
-                # The session was already closed when the last admission
-                # waiter cancelled; its reader is gone, so post-suspension
-                # liveness signals cannot make it serviceable again.
-                allow_liveness_revive=False,
-            )
-        await self._maybe_release_idle_http_bridge_session_lease(session)
+            deferred_cancellation = deferred_cancellation or cancellation
+        if cleanup_error is not None:
+            raise cleanup_error
+        if deferred_cancellation is not None:
+            raise deferred_cancellation
 
     async def _http_bridge_reacquire_snapshot(
         self: Any,
