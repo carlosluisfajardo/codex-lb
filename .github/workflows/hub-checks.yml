@@ -2,6 +2,7 @@ name: Hub checks
 
 # Our fork only: earlier local repairs, replayed against the makers' code, and the hub as a LaunchAgent.
 on:
+  workflow_call:
   push:
     branches: ["opus/hub-20261231"]
     paths: [".github/workflows/hub-checks.yml", "scripts/hub/**"]

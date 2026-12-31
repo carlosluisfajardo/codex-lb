@@ -14,7 +14,7 @@ from app.modules.proxy import service as proxy_service
 from app.modules.proxy._service.http_bridge import request_submit as submit_module
 from app.modules.proxy.cap_partitioning import CapPartition
 from app.modules.proxy.load_balancer import AccountConcurrencyCaps, LoadBalancer
-from tests.unit.test_http_bridge_idle_leases import _make_bridge_session
+from tests.unit.test_http_bridge_idle_leases import _ALLOWED, _make_bridge_session
 
 pytestmark = pytest.mark.unit
 
@@ -126,6 +126,7 @@ async def test_warm_thread_matches_fresh_admission_after_eight_active_streams(mo
     service = proxy_service.ProxyService(cast(Any, nullcontext()))
     monkeypatch.setattr(service._durable_bridge, "lookup_retry_circuit", AsyncMock(return_value=None))
     balancer = service._load_balancer
+    monkeypatch.setattr(balancer, "authorize_account_fresh", AsyncMock(return_value=_ALLOWED))
     session = _make_bridge_session(api_key_id=key_id)
     session.key = proxy_service._HTTPBridgeSessionKey("thread_header", "thread-warm", key_id)
     assert balancer_module.effective_account_concurrency_caps().stream_limit == 8

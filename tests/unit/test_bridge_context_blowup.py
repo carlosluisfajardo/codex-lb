@@ -207,6 +207,14 @@ class TestMidRequestFailurePreservesPreviousResponseId:
             previous_response_id="resp_abc123",
         )
 
+        # This unkeyed warm session reads the dashboard caps before sending.
+        # Keep the test independent of a database, so that it also runs alone.
+        monkeypatch.setattr(
+            proxy_service,
+            "get_settings_cache",
+            lambda: SimpleNamespace(get=AsyncMock(return_value=SimpleNamespace())),
+        )
+
         # Mock the upstream websocket to fail on send
         async def failing_send(*args, **kwargs):
             raise ConnectionError("upstream websocket died")

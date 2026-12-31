@@ -66708,6 +66708,8 @@ async def test_websocket_midstream_close_returns_stream_slot(monkeypatch, discon
     monkeypatch.setattr(proxy_service, "get_settings_cache", lambda: _SettingsCache(settings))
     monkeypatch.setattr(proxy_service, "get_settings", lambda: settings)
     monkeypatch.setattr(service, "_handle_stream_error", AsyncMock())
+    allowed = OwnerAuthorization(OwnerAuthorizationKind.ALLOWED, AccountUsageLimitState.DISABLED)
+    monkeypatch.setattr(service._load_balancer, "authorize_account_fresh", AsyncMock(return_value=allowed))
     sent = asyncio.Event()
     stop = asyncio.Event()
     messages = [

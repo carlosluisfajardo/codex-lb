@@ -32,3 +32,7 @@ jobs:
 
       - name: Smoke import application startup path
         run: uv run python -c "from app.main import create_app; app = create_app(); assert app is not None"
+
+  # Our fork only: pushes start nothing here at the moment, so this file, which can be started by hand, starts ours.
+  hub-checks:
+    uses: ./.github/workflows/hub-checks.yml
