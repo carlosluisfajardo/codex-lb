@@ -194,6 +194,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     except OSError as exc:
         raise SystemExit(f"Unable to prepare log file {args.log_file}: {exc}") from None
 
+    _raise_server_file_limit()
     _run_server(
         "app.main:app",
         host=args.host,
@@ -208,6 +209,22 @@ def main(argv: Sequence[str] | None = None) -> None:
         log_file=args.log_file,
         app_log_level=args.log_level,
     )
+
+
+def _raise_server_file_limit() -> None:
+    """Allow concurrent streams even when launchd starts us with only 256 files."""
+    try:
+        import resource
+    except ImportError:  # Windows
+        return
+
+    try:
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        target = 8192 if hard == resource.RLIM_INFINITY else min(8192, hard)
+        if soft != resource.RLIM_INFINITY and soft < target:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (target, hard))
+    except (OSError, ValueError) as exc:
+        logging.getLogger(__name__).warning("Could not raise server open-file limit: %s", exc)
 
 
 def _run_admin_command(args: argparse.Namespace) -> None:
