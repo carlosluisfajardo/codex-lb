@@ -1,0 +1,158 @@
+name: Hub rehearsal (made-up accounts)
+
+# Runs one state of codex-lb against a made-up server, cut off from the
+# internet, with the real Codex command line and made-up chats. Nothing here
+# decides pass or fail: every observation is written into the summary.
+
+on:
+  push:
+    branches: ["opus/hub-20261231"]
+    paths: [".github/rehearsal/**", ".github/workflows/rehearsal.yml"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rehearsal-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  NEWEST: 42fec2a294d12088ec22a20ed4b8f00ea21e5a06
+  RUNNING_BASE: b264b4aa39207548b668643f81d56b2699578aee
+
+jobs:
+  rehearse:
+    name: ${{ matrix.state }} / ${{ matrix.part.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        state: [running, newest, newest-with-open-repairs]
+        part:
+          - { name: command-line-websocket, run: "cli-owner-out-ws cli-new-ws" }
+          - { name: command-line-http, run: "cli-owner-out-http cli-new-http" }
+          - { name: app-chats, run: "app-owner-out network-drop silence" }
+          - { name: forty-at-once, run: "crowd" }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with: { path: tools, persist-credentials: false }
+      - name: Fetch the state
+        run: bash tools/.github/rehearsal/state.sh "${{ matrix.state }}"
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951
+        with: { python-version: "3.14", enable-cache: false }
+      - name: Install the state and the Codex command line
+        run: |
+          cd src && uv sync --frozen --no-dev --extra metrics --python 3.14 && cd ..
+          npm install -g @openai/codex@0.180.0 && codex --version
+          curl -fsSL https://raw.githubusercontent.com/openai/codex/rust-v0.180.0/codex-rs/models-manager/models.json -o models.json
+      - name: Rehearse, cut off from the internet
+        run: |
+          sudo --preserve-env=PATH,HOME unshare -n -- bash -c '
+            ip link set lo up
+            exec sudo --preserve-env=PATH,HOME -u '"$USER"' env PATH="$PATH" FAKE_MODELS="$PWD/models.json" \
+              "$PWD/src/.venv/bin/python" "$PWD/tools/.github/rehearsal/rehearse.py" "$PWD/src" "${{ matrix.state }}" "$PWD/out" ${{ matrix.part.run }}'
+      - name: Write the summary
+        if: always()
+        run: |
+          { echo '```json'; cat out/results.json 2>/dev/null | head -c 900000; echo; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          rm -rf out/home-*/.codex-lb/*.db-wal || true
+          tar czf seen.tgz --exclude='home-*' --exclude='*.sqlite*' --exclude='.tmp' out || true
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
+        with: { name: "seen-${{ matrix.state }}-${{ matrix.part.name }}", path: seen.tgz, retention-days: 5 }
+
+  open-repairs:
+    name: repair ${{ matrix.repair.pr }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        repair:
+          - { pr: 2875, sha: 697d684d9d20d6f0f250c2dff684cc9dd23dd7aa }
+          - { pr: 2876, sha: 4a243775986c52ddb94d10b15a698f59ef210a54 }
+          - { pr: 2877, sha: 3c52d7fcaad4c988f8fb545fe8b319331b3b9a78 }
+          - { pr: 2878, sha: 45169b36b9742248a2b567500b1bb936bcf2aa33 }
+          - { pr: 2882, sha: 206861bdb580d30f2dd0c8c4bfc3fac785704c8e }
+          - { pr: 2883, sha: d90e18d3dcfdbcdcfbe1847cd47b1bfcfd7b3f58 }
+          - { pr: 2886, sha: ba9dccd9fc143d4db3b0a494e263a4d94885b9b8 }
+          - { pr: 2888, sha: 20af383276891840704344a6859ff7d232115e16 }
+          - { pr: 2889, sha: d91560b80008577b3fa2cc95357284ca4b1deea6 }
+          - { pr: 2896, sha: 75c8214042d02590e6e5a4d5991dfbcb84757899 }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with: { path: tools, persist-credentials: false }
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951
+        with: { python-version: "3.13", enable-cache: false }
+      - name: Their new tests on the newest state, without and with their repair
+        run: |
+          git clone --quiet --filter=blob:none https://github.com/Soju06/codex-lb.git src
+          cd src
+          git fetch --quiet origin "$NEWEST" "pull/${{ matrix.repair.pr }}/head"
+          git checkout --quiet --detach "$NEWEST"
+          git diff --name-only --diff-filter=AM "$NEWEST" "${{ matrix.repair.sha }}" -- 'tests/**/test_*.py' > ../files.txt
+          cat ../files.txt
+          uv sync --frozen --dev
+          git checkout --quiet "${{ matrix.repair.sha }}" -- tests
+          uv run --frozen pytest -q -n 4 --timeout=120 -p no:cacheprovider $(cat ../files.txt) > ../without.txt 2>&1; echo "without: exit $?" | tee -a ../both.txt
+          git checkout --quiet "${{ matrix.repair.sha }}" -- app
+          uv run --frozen pytest -q -n 4 --timeout=120 -p no:cacheprovider $(cat ../files.txt) > ../with.txt 2>&1; echo "with: exit $?" | tee -a ../both.txt
+          cd ..
+          for w in without with; do echo "== $w"; grep -E "^(FAILED|ERROR)|passed|failed" $w.txt | cut -c1-260 | tail -60; done | tee -a both.txt
+          { echo '```'; cat both.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
+        with: { name: "repair-${{ matrix.repair.pr }}", path: "*.txt", retention-days: 5 }
+
+  old-faults:
+    name: faults of the running state, by the makers' tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with: { path: tools, persist-credentials: false }
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951
+        with: { python-version: "3.13", enable-cache: false }
+      - name: Run
+        run: |
+          bash tools/.github/rehearsal/state.sh running
+          cd src && uv sync --frozen --dev
+          git fetch --quiet https://github.com/Soju06/codex-lb.git "$NEWEST"
+          for f in tests/unit/test_http_bridge_terminal_append_writer_lock.py tests/unit/test_sqlite_connection.py \
+                   tests/integration/test_sqlite_terminal_timeout.py tests/unit/test_http_bridge_reply_correlation.py \
+                   tests/unit/test_sse_keepalive_timeout.py tests/integration/test_websocket_idle_loss.py; do
+            git show "$NEWEST:$f" > "$f"
+            echo "== $f" | tee -a ../old.txt
+            uv run --frozen pytest -q --timeout=120 -p no:cacheprovider "$f" > ../one.txt 2>&1; echo "exit $?" >> ../old.txt
+            grep -E "^(FAILED|ERROR|E  )|passed|failed" ../one.txt | cut -c1-240 | tail -25 | tee -a ../old.txt
+          done
+          { echo '```'; cat ../old.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
+        with: { name: old-faults, path: old.txt, retention-days: 5 }
+
+  our-lines:
+    name: our lost-line tests on ${{ matrix.state }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        state: [running, newest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with: { path: tools, persist-credentials: false }
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951
+        with: { python-version: "3.13", enable-cache: false }
+      - name: Run
+        run: |
+          bash tools/.github/rehearsal/state.sh "${{ matrix.state }}"
+          cd src && uv sync --frozen --dev
+          cp ../tools/.github/rehearsal/tests/*.py tests/unit/
+          uv run --frozen pytest -q --timeout=120 -p no:cacheprovider tests/unit/test_ours_*.py tests/integration/test_http_bridge_reacquire_caps.py > ../lines.txt 2>&1; echo "exit $?" >> ../lines.txt
+          grep -E "^(FAILED|ERROR|E  )|passed|failed|exit" ../lines.txt | cut -c1-240 | tail -40
+          { echo '```'; tail -60 ../lines.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
+        with: { name: "lines-${{ matrix.state }}", path: lines.txt, retention-days: 5 }
