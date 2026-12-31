@@ -1,0 +1,69 @@
+name: Hub checks
+
+# Our fork only: earlier local repairs, replayed against the makers' code, and the hub as a LaunchAgent.
+on:
+  push:
+    branches: ["opus/hub-20261231"]
+    paths: [".github/workflows/hub-checks.yml", "scripts/hub/**"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: hub-checks-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  repairs:
+    name: Earlier repairs on this code
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951
+        with:
+          python-version: "3.14"
+          enable-cache: true
+      - run: uv sync --dev --frozen
+      - name: Warm thread and the dashboard's limit
+        run: uv run pytest -q -ra tests/unit/test_http_bridge_reacquire_caps.py tests/unit/test_http_bridge_idle_leases.py
+      - name: Slots after an early close, a lost line, an interrupted submit
+        if: always()
+        run: |
+          uv run pytest -q -ra tests/unit/test_proxy_http_bridge.py -k "thread_bridge_closed_wrapper or submit_cleanup or cleanup_http_bridge_submit"
+          uv run pytest -q -ra tests/unit/test_proxy_utils.py -k "websocket_midstream_close or native_transport_failure_after_event or startup_cleanup_guard"
+          uv run pytest -q -ra tests/unit/test_proxy_api_responses_contract.py -k "disconnect or closes_inner_stream"
+      - name: The makers relay a refused request to Codex as it came
+        if: always()
+        run: uv run pytest -q -ra tests/unit/test_proxy_api_responses_contract.py -k "raw_error_frame or valid_error_frame_byte_identical"
+      - name: Lines are renewed before the 60 minute limit
+        if: always()
+        run: uv run pytest -q -ra tests/unit/test_proxy_http_bridge.py -k "connection_age or aged"
+      - name: Send failure in the middle of a request
+        if: always()
+        run: uv run pytest -q -ra tests/unit/test_bridge_context_blowup.py
+      - name: Not in this code (expected red) - interrupted WebSocket open
+        if: always()
+        continue-on-error: true
+        run: uv run pytest -q -ra tests/unit/test_proxy_utils.py -k websocket_failed_open_interrupted
+      - name: Not in this code (expected red) - open-file limit
+        if: always()
+        continue-on-error: true
+        run: uv run pytest -q -ra tests/unit/test_cli_file_limit.py
+
+  launchagent:
+    name: The hub as a LaunchAgent
+    runs-on: macos-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951
+        with:
+          python-version: "3.14"
+          enable-cache: true
+      - run: uv sync --frozen --no-dev
+      - run: bash scripts/hub/launchagent_rehearsal.sh

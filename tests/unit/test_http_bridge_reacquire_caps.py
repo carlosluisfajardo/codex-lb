@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import time
+from contextlib import nullcontext
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import AsyncMock
@@ -8,6 +10,7 @@ import pytest
 
 import app.modules.proxy.load_balancer as balancer_module
 from app.core.clients.proxy import ProxyResponseError
+from app.modules.proxy import service as proxy_service
 from app.modules.proxy._service.http_bridge import request_submit as submit_module
 from app.modules.proxy.cap_partitioning import CapPartition
 from app.modules.proxy.load_balancer import AccountConcurrencyCaps, LoadBalancer
@@ -108,4 +111,64 @@ async def test_idle_reacquire_observes_dashboard_cap_changes(monkeypatch, key_id
         assert get_settings.await_count == 5
     finally:
         await balancer.release_account_lease(occupied)
+    assert await balancer.account_pressure_snapshot(session.account.id) == (0, 0, 0.0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("key_id", [None, "key-caps"])
+@pytest.mark.parametrize(("limit", "admitted"), [(96, True), (8, False)])
+async def test_warm_thread_matches_fresh_admission_after_eight_active_streams(monkeypatch, key_id, limit, admitted):
+    startup = balancer_module.get_settings().model_copy(update={"proxy_account_stream_limit": 8})
+    monkeypatch.setattr(balancer_module, "get_settings", lambda: startup)
+    dashboard = SimpleNamespace(proxy_account_stream_limit=limit, proxy_api_key_fair_share_congestion_threshold_pct=0)
+    get_settings = AsyncMock(return_value=dashboard)
+    monkeypatch.setattr(submit_module, "_service_get_settings_cache", lambda: SimpleNamespace(get=get_settings))
+    service = proxy_service.ProxyService(cast(Any, nullcontext()))
+    monkeypatch.setattr(service._durable_bridge, "lookup_retry_circuit", AsyncMock(return_value=None))
+    balancer = service._load_balancer
+    session = _make_bridge_session(api_key_id=key_id)
+    session.key = proxy_service._HTTPBridgeSessionKey("thread_header", "thread-warm", key_id)
+    assert balancer_module.effective_account_concurrency_caps().stream_limit == 8
+    caps = balancer_module.effective_account_concurrency_caps(dashboard)
+    assert caps.stream_limit == limit
+    occupied = [await balancer.acquire_account_lease(session.account.id, kind="stream") for _ in range(8)]
+    assert all(occupied)
+    fresh = await balancer.acquire_account_lease(session.account.id, kind="stream", concurrency_caps=caps)
+    assert (fresh is not None) is admitted
+    await balancer.release_account_lease(fresh)
+
+    class ReachedPrewarm(Exception):
+        pass
+
+    async def stop_before_send(*args, **kwargs):
+        assert await balancer.account_pressure_snapshot(session.account.id) == (0, 9, 0.0)
+        raise ReachedPrewarm
+
+    monkeypatch.setattr(service, "_maybe_prewarm_http_bridge_session", stop_before_send)
+    state = proxy_service._WebSocketRequestState(
+        request_id="warm-thread",
+        model="gpt-5.2",
+        service_tier=None,
+        reasoning_effort=None,
+        api_key_reservation=None,
+        started_at=time.monotonic(),
+        transport="http",
+        skip_request_log=True,
+    )
+    try:
+        with pytest.raises(ReachedPrewarm if admitted else ProxyResponseError) as caught:
+            await service._submit_http_bridge_request(
+                session,
+                request_state=state,
+                text_data='{"type":"response.create","model":"gpt-5.2","input":"hi"}',
+                queue_limit=8,
+            )
+        if isinstance(caught.value, ProxyResponseError):
+            assert caught.value.status_code == 429
+            assert caught.value.payload["error"]["code"] == "account_stream_cap"
+        assert session.admission_waiter_count == 0
+        assert await balancer.account_pressure_snapshot(session.account.id) == (0, 8, 0.0)
+    finally:
+        for lease in occupied:
+            await balancer.release_account_lease(lease)
     assert await balancer.account_pressure_snapshot(session.account.id) == (0, 0, 0.0)
