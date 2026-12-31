@@ -1,0 +1,23 @@
+name: Store rehearsal
+# A made-up store of the shape of a busy one goes through the new steps and back, on GitHub's own machines. No real account, key or row.
+on:
+  push:
+    branches: ["opus/hub-20261231"]
+    paths: [".github/workflows/store-rehearsal.yml", ".github/store-rehearsal/**"]
+permissions:
+  contents: read
+jobs:
+  shape:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with: {path: new, persist-credentials: false}
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with: {path: old, ref: b264b4aa39207548b668643f81d56b2699578aee, persist-credentials: false}
+      - run: python3 -m pip install --disable-pip-version-check --target "$RUNNER_TEMP/uv" -q uv==0.14.0
+      - run: for tree in old new; do (cd $tree && PATH="$RUNNER_TEMP/uv/bin:$PATH" uv sync --frozen --no-dev -q --managed-python --python 3.14); done
+      - run: |
+          export REHEARSAL="$RUNNER_TEMP/rehearsal" OLD_TREE="$PWD/old" NEW_TREE="$PWD/new"
+          mkdir -p "$REHEARSAL"
+          sudo unshare --net bash -c 'ip link set lo up && exec setpriv --reuid='"$(id -u)"' --regid='"$(id -g)"' --init-groups env PATH="$0" REHEARSAL="$1" OLD_TREE="$2" NEW_TREE="$3" "$2/.venv/bin/python" "$3/.github/store-rehearsal/rehearse.py" shape' "$PATH" "$REHEARSAL" "$OLD_TREE" "$NEW_TREE"
