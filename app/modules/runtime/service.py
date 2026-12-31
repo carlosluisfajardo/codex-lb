@@ -20,7 +20,9 @@ _GITHUB_LATEST_RELEASE_URL = "https://api.github.com/repos/Soju06/codex-lb/relea
 _LATEST_RELEASE_PAGE_URL = "https://github.com/Soju06/codex-lb/releases/latest"
 _VERSION_RE = re.compile(
     r"^v?(?P<major>0|[1-9]\d*)\.(?P<minor>0|[1-9]\d*)\.(?P<patch>0|[1-9]\d*)"
-    r"(?:-(?P<prerelease>[0-9A-Za-z.-]+))?$"
+    # A local part (``+crew.20261231``) names somebody's own build. As with semver
+    # build metadata it takes no part in the comparison.
+    r"(?:-(?P<prerelease>[0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$"
 )
 
 

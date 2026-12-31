@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from app import __version__
 from app.modules.runtime.service import RuntimeVersionService
 
 
@@ -73,6 +74,36 @@ async def test_runtime_version_compares_prerelease_identifiers() -> None:
         status = await service.get_version_status()
 
     assert status.latest_version == "1.20.0-beta.2"
+    assert status.update_available is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("latest_tag", "update_available"),
+    [("v1.24.0", False), ("v1.25.0-beta.9", False), ("v1.25.0-beta.10", True), ("v1.25.0", True)],
+)
+async def test_runtime_version_compares_an_own_build_by_its_release_number(
+    latest_tag: str, update_available: bool
+) -> None:
+    service = RuntimeVersionService(current_version="1.25.0-beta.9+crew.20261231", ttl_seconds=60)
+    session = _mock_session(_mock_response(json_data={"tag_name": latest_tag}))
+
+    with patch("app.modules.runtime.service.aiohttp.ClientSession", return_value=session):
+        status = await service.get_version_status()
+
+    assert status.current_version == "1.25.0-beta.9+crew.20261231"
+    assert status.update_available is update_available
+
+
+@pytest.mark.asyncio
+async def test_runtime_version_of_this_very_build_still_learns_of_a_newer_release() -> None:
+    service = RuntimeVersionService(ttl_seconds=60)
+    session = _mock_session(_mock_response(json_data={"tag_name": "v999.0.0"}))
+
+    with patch("app.modules.runtime.service.aiohttp.ClientSession", return_value=session):
+        status = await service.get_version_status()
+
+    assert status.current_version == __version__
     assert status.update_available is True
 
 
