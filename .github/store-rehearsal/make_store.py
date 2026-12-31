@@ -3,6 +3,7 @@
 Runs with the OLD build (its models, its key file). Small tables go through its models, the large ones through plain SQL."""
 
 import argparse
+import calendar
 import hashlib
 import json
 import os
@@ -148,13 +149,15 @@ fill("sticky_sessions", ("key", "kind", "account_id", "updated_at"), ((f"{sha(st
 fill("quota_planner_decisions", ("id", "mode", "account_id", "action", "reason", "state_before_json", "state_after_json", "status", "idempotency_key", "created_at"),
      ((str(uuid.UUID(int=random.getrandbits(128))), "shadow", accounts[i % 9], "none", "made-up", json.dumps({"n": i, "pad": "x" * 300}), "{}", "planned", f"idem-{i}",
        at(SPAN - SPAN * i / given.decisions)) for i in range(given.decisions)))
-hour = int(NOW.timestamp()) // 3600 * 3600
+# The folds of the usage tables stand two whole hours back, on a full hour as the program always leaves them.
+hour = (calendar.timegm(NOW.timetuple()) // 3600 - 3) * 3600
+folded = datetime.fromtimestamp(hour + 3600, timezone.utc).strftime("%Y-%m-%d %H:%M:%S.%f")
 fill("request_conversation_hourly_rollups", ("bucket_epoch", "conversation_id", "account_id", "request_count"),
      ((hour - i % 1000 * 3600, f"{conversations[i % 4000]}-{i // 1000}", accounts[i % 9], 5) for i in range(given.rollups)))
 fill("request_usage_hourly_rollups", ("bucket_epoch", "account_id", "api_key_id", "model", "service_tier", "request_kind", "request_count", "input_tokens"),
      ((hour - i // 27 * 3600, accounts[i % 9], "", MODELS[i // 9 % 3], "", "normal", 5, 500_000) for i in range(given.rollups // 6)))
 db.execute("INSERT OR REPLACE INTO account_usage_rollup_state (id, folded_through, hourly_folded_through, conversation_folded_through, reports_folded_through) "
-           "VALUES (1, ?, ?, ?, ?)", (at(7200),) * 4)
+           "VALUES (1, ?, ?, ?, ?)", (folded,) * 4)
 db.executemany("INSERT INTO account_usage_rollups (account_id, request_count, input_tokens, total_cost_usd) VALUES (?, 1000, 90000000, 410.5)", ((one,) for one in accounts))
 for name, sql in later:
     if "http_bridge_operation_events" not in sql:

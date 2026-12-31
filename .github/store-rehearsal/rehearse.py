@@ -24,8 +24,12 @@ from pathlib import Path
 import rows
 
 ROOT, OLD, NEW, HERE = Path(os.environ["REHEARSAL"]), Path(os.environ["OLD_TREE"]), Path(os.environ["NEW_TREE"]), Path(__file__).resolve().parent
-OURS, THEIRS = "20260918_000000_merge_scim_and_overflow_heads", "20261221_000000_merge_pool_share_and_main_heads"
-LOGS, NUMBER = ROOT / "logs", itertools.count(1)
+OURS = "20260918_000000_merge_scim_and_overflow_heads"
+THEIRS = next(line.split('"')[1] for line in subprocess.run(  # the newest step of whatever NEW is
+    [str(NEW / ".venv/bin/python"), "-c", "from alembic.script import ScriptDirectory as S; print('\"' + S('app/db/alembic').get_current_head() + '\"')"],
+    cwd=NEW, stdout=subprocess.PIPE, text=True, check=True).stdout.splitlines() if line.startswith('"'))
+LOGS, NUMBER, FENCED = ROOT / "logs", itertools.count(1), os.environ.get("REHEARSE_FENCED") == "1"
+STAY = int(os.environ.get("REHEARSE_STAY", "100"))
 TELLING = re.compile(r"Running SQLite startup|Skipping SQLite startup|passed in|pre-migration backup|Migration (executed|failed)|migration complete|Error: |Error\b.*:|"
                      r"Schema drift|Purged|pruned|deleted_operations=[1-9]|Reconciled|retired the legacy|Refusing|went back")
 
@@ -99,6 +103,10 @@ def check(build, data):
 
 
 def server(build, data, stay=0, **more):
+    if FENCED:  # no server on this machine: the store's part of the start alone, and each tidying job once
+        code, took, lines = run(build, data, HERE / "first_start.py", *(["jobs"] if stay else []), show=re.compile(TELLING.pattern + r"|DOOR|^job |ERROR"), **more)
+        say("       ", "READY" if code == 0 else "REFUSED", ", ".join(f"{k[9:]}={v}" for k, v in more.items()))
+        return code == 0 and took
     with socket.socket() as one:
         one.bind(("127.0.0.1", 0))
         port = one.getsockname()[1]
@@ -131,11 +139,15 @@ def server(build, data, stay=0, **more):
 
 
 def copy(data, name):
+    left = data / "store.db-wal"
+    if left.exists() and left.stat().st_size:  # a copy of store.db alone would miss what still lies in here
+        db = sqlite3.connect(data / "store.db")
+        say(f"      ({left.stat().st_size / 1e6:.1f} MB still lay in store.db-wal; folded in: {db.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchone()})")
+        db.close()
     target, began = ROOT / name, time.monotonic()
     target.mkdir()
     for file in ("store.db", "encryption.key"):
         subprocess.run(["cp", *(["-c"] if sys.platform == "darwin" else []), str(data / file), str(target / file)], check=True)
-    assert not (data / "store.db-wal").exists() or (data / "store.db-wal").stat().st_size == 0, "the store was not closed"
     if (took := time.monotonic() - began) > 2:
         say(f"      (a plain copy of {(target / 'store.db').stat().st_size / 1e9:.2f} GB took {took:.1f} s)")
     return target
@@ -143,8 +155,8 @@ def copy(data, name):
 
 def drop(data):
     for file in sorted(data.iterdir()):
-        file.unlink()  # made-up files of this rehearsal, on a machine that ends with it
-    data.rmdir()
+        os.truncate(file, 0)  # made-up files of this rehearsal: the space goes back, the names stay
+    data.rename(data.with_name(f"{data.name}-done-{next(NUMBER)}"))
 
 
 def make(name, *words):
@@ -319,7 +331,12 @@ def shape():
     run(OLD, h, HERE / "probe.py", "old8", show=None)
 
 
-def cold():
+def cold(data=None):
+    """Nothing of the store in memory; or, with REHEARSE_WARM, all of it: a rented disk answers too few single reads a second for a cold scan."""
+    if os.environ.get("REHEARSE_WARM"):
+        subprocess.run(f"cat {data}/store.db >/dev/null", shell=True, check=True)
+    if sys.platform != "linux" or os.environ.get("REHEARSE_WARM"):
+        return
     subprocess.run("sync; echo 3 | sudo -n tee /proc/sys/vm/drop_caches", shell=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
@@ -342,7 +359,7 @@ def size(gigabytes=16.77, text=150_000, events=46):
 
     part("1. the steps by hand, nothing of the store in memory")
     work = copy(base, "work")
-    cold()
+    cold(work)
     with Watch(work) as watch:
         migrate(NEW, work, "upgrade")
     say("     ", watch, "| store", f"{(work / 'store.db').stat().st_size / 1e9:.2f} GB")
@@ -353,14 +370,14 @@ def size(gigabytes=16.77, text=150_000, events=46):
 
     part("2. way back ONE")
     migrate(NEW, work, "stamp", OURS)
-    cold()
+    cold(work)
     server(OLD, work, stay=5, CODEX_LB_DATABASE_MIGRATE_ON_STARTUP="false")
     server(OLD, work, stay=5, CODEX_LB_DATABASE_MIGRATE_ON_STARTUP="false")
 
     part("3. way back TWO")
     migrate(NEW, work, "stamp", THEIRS)
     held = rows.sums(work / "store.db", old_columns)
-    cold()
+    cold(work)
     with Watch(work) as watch:
         run(NEW, work, HERE / "way_back.py", OURS)
     say("     ", watch)
@@ -371,19 +388,19 @@ def size(gigabytes=16.77, text=150_000, events=46):
 
     part("4. the program does it all by itself at its first start (scan, copy, steps), and what its jobs take away")
     work = copy(base, "work")
-    cold()
+    cold(work)
     with Watch(work) as watch:
-        server(NEW, work, stay=240)
+        server(NEW, work, stay=STAY)
     say("     ", watch, "| beside it:", [f"{one.name} {one.stat().st_size / 1e9:.2f} GB" for one in sorted(work.glob("*pre-migrate*"))])
     after = counts(work / "store.db")
-    say("      rows after four minutes of the NEW build:", json.dumps({name: [number, after.get(name)] for name, number in numbers.items() if after.get(name) != number}))
+    say("      rows after a while of the NEW build:", json.dumps({name: [number, after.get(name)] for name, number in numbers.items() if after.get(name) != number}))
     say("      tables of its own:", json.dumps({name: number for name, number in after.items() if name not in numbers}))
     server(NEW, work, stay=5)
     drop(work)
     work = copy(base, "work")
-    server(OLD, work, stay=240)
+    server(OLD, work, stay=STAY)
     after = counts(work / "store.db")
-    say("      rows after four minutes of the OLD build:", json.dumps({name: [number, after.get(name)] for name, number in numbers.items() if after.get(name) != number}))
+    say("      rows after a while of the OLD build:", json.dumps({name: [number, after.get(name)] for name, number in numbers.items() if after.get(name) != number}))
     drop(work)
 
     part("5. ended in the middle of the long step")
@@ -409,6 +426,7 @@ def size(gigabytes=16.77, text=150_000, events=46):
 if __name__ == "__main__":
     for folder in (LOGS, ROOT / "home", ROOT / "tmp"):
         folder.mkdir(parents=True, exist_ok=True)
+    say("OLD ends with", OURS, "| NEW ends with", THEIRS)
     say("sqlite here", sqlite3.sqlite_version, "| python", sys.version.split()[0], "| processors", os.cpu_count())
     disk("at the start")
     {"shape": shape, "size": size}[sys.argv[1]](*map(float, sys.argv[2:]))
